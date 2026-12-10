@@ -1,0 +1,378 @@
+name: Personal macOS Build
+
+on:
+  schedule:
+    # Build daily at 04:00 UTC if upstream main or an unmerged PR moved.
+    - cron: '0 4 * * *'
+  workflow_dispatch:
+    inputs:
+      force_rebuild:
+        description: Rebuild even if upstream main and PR commits match the latest release
+        required: false
+        default: false
+        type: boolean
+      include_pr_60939:
+        description: Include PR #60939 (Open in custom icons, Positron preset, OS file manager icons)
+        required: false
+        default: true
+        type: boolean
+      include_pr_61138:
+        description: Include PR #61138 (Visual Orchestration Chart Builder and Live Team Map)
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: personal-mac-build
+  cancel-in-progress: false
+
+jobs:
+  check:
+    name: Check upstream and PR state
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      should_build: ${{ steps.resolve.outputs.should_build }}
+      upstream_sha: ${{ steps.resolve.outputs.upstream_sha }}
+      include_pr_60939: ${{ steps.resolve.outputs.include_pr_60939 }}
+      include_pr_61138: ${{ steps.resolve.outputs.include_pr_61138 }}
+      pr_60939_sha: ${{ steps.resolve.outputs.pr_60939_sha }}
+      pr_61138_sha: ${{ steps.resolve.outputs.pr_61138_sha }}
+      build_key: ${{ steps.resolve.outputs.build_key }}
+    steps:
+      - name: Resolve upstream main and PR status
+        id: resolve
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FORCE_REBUILD: ${{ github.event.inputs.force_rebuild || 'false' }}
+          WANT_60939: ${{ github.event.inputs.include_pr_60939 || 'true' }}
+          WANT_61138: ${{ github.event.inputs.include_pr_61138 || 'true' }}
+          FORK_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+
+          upstream_sha="$(gh api repos/stablyai/orca/commits/main --jq .sha)"
+
+          check_pr() {
+            local pr_number="$1" branch="$2" want="$3"
+            local merged_at="" state="" pr_sha="disabled" include="false"
+            if [[ "$want" == "true" ]]; then
+              merged_at="$(gh api "repos/stablyai/orca/pulls/${pr_number}" --jq '.merged_at // empty' || true)"
+              state="$(gh api "repos/stablyai/orca/pulls/${pr_number}" --jq '.state // empty' || true)"
+              if [[ -n "$merged_at" ]]; then
+                pr_sha="merged"
+                include="false"
+              elif [[ "$state" == "closed" ]]; then
+                pr_sha="closed"
+                include="false"
+              else
+                pr_sha="$(gh api "repos/${FORK_REPO}/git/ref/heads/${branch}" --jq .object.sha)"
+                include="true"
+              fi
+            fi
+            printf '%s\t%s\n' "$include" "$pr_sha"
+          }
+
+          IFS=$'\t' read -r include_60939 sha_60939 < <(check_pr 60939 feat/open-in-custom-icons-positron-file-manager "$WANT_60939")
+          IFS=$'\t' read -r include_61138 sha_61138 < <(check_pr 61138 feat/orchestration-chart-builder "$WANT_61138")
+
+          build_key="${upstream_sha:0:11}-${sha_60939:0:11}-${sha_61138:0:11}"
+
+          prev_key=""
+          manifest_url="https://github.com/${FORK_REPO}/releases/download/personal-latest/build-manifest.json"
+          if prev_json="$(curl -fsSL "$manifest_url" 2>/dev/null)"; then
+            prev_key="$(node -e 'const d = JSON.parse(process.argv[1]); process.stdout.write(d.buildKey || "");' "$prev_json" 2>/dev/null || true)"
+          fi
+
+          should_build="false"
+          if [[ "$FORCE_REBUILD" == "true" || "$build_key" != "$prev_key" ]]; then
+            should_build="true"
+          fi
+
+          echo "Upstream main : $upstream_sha"
+          echo "PR #60939     : include=$include_60939 ($sha_60939)"
+          echo "PR #61138     : include=$include_61138 ($sha_61138)"
+          echo "Build key     : $build_key (previous: ${prev_key:-none})"
+          echo "Should build  : $should_build"
+
+          {
+            echo "should_build=$should_build"
+            echo "upstream_sha=$upstream_sha"
+            echo "include_pr_60939=$include_60939"
+            echo "include_pr_61138=$include_61138"
+            echo "pr_60939_sha=$sha_60939"
+            echo "pr_61138_sha=$sha_61138"
+            echo "build_key=$build_key"
+          } >> "$GITHUB_OUTPUT"
+
+  build-mac:
+    name: Build macOS arm64 bundle
+    needs: check
+    if: needs.check.outputs.should_build == 'true'
+    runs-on: macos-latest
+    timeout-minutes: 60
+    env:
+      ORCA_BACKGROUND_LAUNCH: '1'
+      NODE_OPTIONS: --max-old-space-size=4096
+      CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+    steps:
+      - name: Checkout personal build scripts
+        uses: actions/checkout@v6
+        with:
+          path: _personal
+          persist-credentials: false
+
+      - name: Clone upstream main at pinned SHA
+        env:
+          UPSTREAM_SHA: ${{ needs.check.outputs.upstream_sha }}
+        run: |
+          set -euo pipefail
+          git clone --filter=blob:none --branch main https://github.com/stablyai/orca.git orca
+          git -C orca checkout -B personal-head "$UPSTREAM_SHA"
+
+      - name: Merge unmerged personal PRs onto upstream main
+        id: merge
+        working-directory: orca
+        env:
+          FORK_URL: https://github.com/${{ github.repository }}.git
+          INCLUDE_60939: ${{ needs.check.outputs.include_pr_60939 }}
+          INCLUDE_61138: ${{ needs.check.outputs.include_pr_61138 }}
+        run: |
+          set -euo pipefail
+          pr_specs="$(node -e '
+            const specs = [];
+            if (process.env.INCLUDE_60939 === "true") {
+              specs.push({ prNumber: 60939, branch: "feat/open-in-custom-icons-positron-file-manager" });
+            }
+            if (process.env.INCLUDE_61138 === "true") {
+              specs.push({ prNumber: 61138, branch: "feat/orchestration-chart-builder" });
+            }
+            process.stdout.write(JSON.stringify(specs));
+          ')"
+          PR_SPECS="$pr_specs" node ../_personal/scripts/merge-personal-prs.mjs
+
+      - name: Disable upstream auto-updater on personal builds
+        working-directory: orca
+        run: node ../_personal/scripts/disable-upstream-updater.mjs
+
+      - name: Compute build metadata
+        id: meta
+        env:
+          UPSTREAM_SHA: ${{ needs.check.outputs.upstream_sha }}
+        run: |
+          set -euo pipefail
+          node - <<'NODE' >> "$GITHUB_OUTPUT"
+          const pkg = require('./orca/package.json');
+          const pm = pkg.packageManager || '';
+          const pnpmVersion = pm.startsWith('pnpm@') ? pm.split('@')[1].split('+')[0] : '12.18.0';
+          const date = new Date().toISOString().slice(0, 10).replace(/-/g, '');
+          const upstreamShort = process.env.UPSTREAM_SHA.slice(0, 11);
+          const buildVersion = `${pkg.version}-personal.${date}.${upstreamShort}`;
+          console.log(`pnpm_version=${pnpmVersion}`);
+          console.log(`base_version=${pkg.version}`);
+          console.log(`build_version=${buildVersion}`);
+          console.log(`built_at=${new Date().toISOString()}`);
+          NODE
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: ${{ steps.meta.outputs.pnpm_version }}
+          run_install: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version-file: orca/package.json
+          check-latest: true
+          cache: pnpm
+          cache-dependency-path: |
+            orca/pnpm-lock.yaml
+            orca/mobile/pnpm-lock.yaml
+
+      - name: Cache Electron and electron-builder downloads
+        uses: actions/cache@v5
+        with:
+          path: |
+            ~/Library/Caches/electron
+            ~/Library/Caches/electron-builder
+          key: personal-eb-${{ hashFiles('orca/package.json') }}
+          restore-keys: |
+            personal-eb-
+
+      - name: Cache Cargo registry and git dependencies
+        uses: actions/cache@v5
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: personal-cargo-${{ hashFiles('orca/native/**/Cargo.lock') }}
+          restore-keys: |
+            personal-cargo-
+
+      - name: Cache macOS Swift native helpers
+        id: macos-native-helpers
+        uses: actions/cache@v5
+        with:
+          path: |
+            orca/native/computer-use-macos/.build/release
+            orca/native/keyboard-layout-macos/.build/release
+            orca/native/menu-bar-macos/.build/release
+            orca/native/notification-status-macos/.build/release
+            orca/native/process-footprint-macos/.build/release
+            orca/native/socket-owner-macos/.build/release
+          key: personal-mac-helpers-${{ hashFiles('orca/native/*-macos/**', 'orca/config/scripts/native-build/macos/**', 'orca/resources/build/entitlements.computer-use.mac.plist', 'orca/resources/build/icon.icns') }}
+
+      - name: Install root and mobile dependencies
+        working-directory: orca
+        env:
+          LOCKFILE_REFRESH: ${{ steps.merge.outputs.lockfile_refresh }}
+        run: |
+          set -euo pipefail
+          if [[ "$LOCKFILE_REFRESH" == "true" ]]; then
+            pnpm install --no-frozen-lockfile --cpu=current,arm64
+          else
+            pnpm install --frozen-lockfile --cpu=current,arm64
+          fi
+          pnpm -C mobile install --frozen-lockfile
+
+      - name: Build desktop assets, native helpers, and Electron runtime
+        working-directory: orca
+        env:
+          ORCA_REUSE_MACOS_NATIVE_HELPERS: ${{ steps.macos-native-helpers.outputs.cache-hit == 'true' && '1' || '' }}
+        run: |
+          set -euo pipefail
+          pnpm run build:desktop:assets
+          pnpm run build:native
+          pnpm run ensure:electron-runtime
+
+      - name: Package macOS arm64 DMG and ZIP
+        working-directory: orca
+        env:
+          ORCA_BUILD_COMMIT: ${{ steps.merge.outputs.merged_sha }}
+          ORCA_LOCAL_BUILD_VERSION: ${{ steps.meta.outputs.build_version }}
+        run: |
+          set -euo pipefail
+          pnpm exec electron-builder --config config/electron-builder.config.cjs --mac dmg zip --arm64 --publish never
+
+      - name: Stage release artifacts and build manifest
+        run: |
+          set -euo pipefail
+          rm -rf _release && mkdir -p _release
+
+          dmg_file="$(find orca/dist -maxdepth 1 -name '*.dmg' | head -n 1)"
+          zip_file="$(find orca/dist -maxdepth 1 -name '*.zip' | head -n 1)"
+
+          if [[ -z "$dmg_file" || ! -s "$dmg_file" ]]; then
+            echo "::error::Missing or empty macOS DMG artifact in orca/dist"
+            ls -la orca/dist || true
+            exit 1
+          fi
+          if [[ -z "$zip_file" || ! -s "$zip_file" ]]; then
+            echo "::error::Missing or empty macOS ZIP artifact in orca/dist"
+            ls -la orca/dist || true
+            exit 1
+          fi
+
+          cp "$dmg_file" _release/orca-macos-arm64.dmg
+          cp "$zip_file" _release/orca-macos-arm64.zip
+
+          node - <<'NODE'
+          const { writeFileSync } = require('node:fs');
+          const includedPrs = [];
+          if (process.env.INCLUDE_60939 === 'true') includedPrs.push(60939);
+          if (process.env.INCLUDE_61138 === 'true') includedPrs.push(61138);
+
+          const manifest = {
+            version: process.env.BUILD_VERSION,
+            baseVersion: process.env.BASE_VERSION,
+            buildKey: process.env.BUILD_KEY,
+            upstreamSha: process.env.UPSTREAM_SHA,
+            mergedSha: process.env.MERGED_SHA,
+            includedPrs,
+            prCommits: {
+              60939: process.env.PR_60939_SHA,
+              61138: process.env.PR_61138_SHA
+            },
+            builtAt: process.env.BUILT_AT
+          };
+          writeFileSync('_release/build-manifest.json', `${JSON.stringify(manifest, null, 2)}\n`);
+
+          const prLines = includedPrs.length > 0
+            ? includedPrs.map((n) => `- PR #${n}: \`https://github.com/stablyai/orca/pull/${n}\``).join('\n')
+            : '- No extra PRs needed (already merged upstream)';
+
+          const notes = [
+            `Personal macOS (arm64) build \`${manifest.version}\``,
+            '',
+            `- **Upstream**: \`stablyai/orca@main\` (\`${manifest.upstreamSha.slice(0, 11)}\`)`,
+            `- **Merged HEAD**: \`${manifest.mergedSha}\``,
+            `- **Built at**: \`${manifest.builtAt}\``,
+            '',
+            '### Included PRs',
+            prLines,
+            '',
+            '### Quick install / update on macOS',
+            '```bash',
+            'update-orca-personal',
+            '```'
+          ].join('\n');
+          writeFileSync('_release/release-notes.md', `${notes}\n`);
+          NODE
+          ls -lh _release
+        env:
+          BUILD_VERSION: ${{ steps.meta.outputs.build_version }}
+          BASE_VERSION: ${{ steps.meta.outputs.base_version }}
+          BUILD_KEY: ${{ needs.check.outputs.build_key }}
+          UPSTREAM_SHA: ${{ needs.check.outputs.upstream_sha }}
+          MERGED_SHA: ${{ steps.merge.outputs.merged_sha }}
+          INCLUDE_60939: ${{ needs.check.outputs.include_pr_60939 }}
+          INCLUDE_61138: ${{ needs.check.outputs.include_pr_61138 }}
+          PR_60939_SHA: ${{ needs.check.outputs.pr_60939_sha }}
+          PR_61138_SHA: ${{ needs.check.outputs.pr_61138_sha }}
+          BUILT_AT: ${{ steps.meta.outputs.built_at }}
+
+      - name: Publish personal-latest GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUILD_VERSION: ${{ steps.meta.outputs.build_version }}
+        run: |
+          set -euo pipefail
+          if gh release view personal-latest --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload personal-latest \
+              _release/orca-macos-arm64.dmg \
+              _release/orca-macos-arm64.zip \
+              _release/build-manifest.json \
+              --repo "$GITHUB_REPOSITORY" \
+              --clobber
+            gh release edit personal-latest \
+              --repo "$GITHUB_REPOSITORY" \
+              --title "Personal Build v${BUILD_VERSION}" \
+              --notes-file _release/release-notes.md \
+              --prerelease
+          else
+            gh release create personal-latest \
+              _release/orca-macos-arm64.dmg \
+              _release/orca-macos-arm64.zip \
+              _release/build-manifest.json \
+              --repo "$GITHUB_REPOSITORY" \
+              --target personal-build \
+              --title "Personal Build v${BUILD_VERSION}" \
+              --notes-file _release/release-notes.md \
+              --prerelease
+          fi
+
+      - name: Write workflow summary
+        run: |
+          cat <<EOF >> "$GITHUB_STEP_SUMMARY"
+          ### Personal Orca Build Complete
+          - **Version**: \`${{ steps.meta.outputs.build_version }}\`
+          - **Upstream SHA**: \`${{ needs.check.outputs.upstream_sha }}\`
+          - **PR #60939**: \`${{ needs.check.outputs.include_pr_60939 }}\` (\`${{ needs.check.outputs.pr_60939_sha }}\`)
+          - **PR #61138**: \`${{ needs.check.outputs.include_pr_61138 }}\` (\`${{ needs.check.outputs.pr_61138_sha }}\`)
+          - **Release**: https://github.com/${{ github.repository }}/releases/tag/personal-latest
+          EOF
