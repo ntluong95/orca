@@ -246,7 +246,34 @@ jobs:
           ORCA_REUSE_MACOS_NATIVE_HELPERS: ${{ steps.macos-native-helpers.outputs.cache-hit == 'true' && '1' || '' }}
         run: |
           set -euo pipefail
-          pnpm run build:desktop:assets
+          node - <<'NODE'
+          const { execSync } = require('node:child_process');
+          const { existsSync, readFileSync } = require('node:fs');
+
+          const pkg = JSON.parse(readFileSync('package.json', 'utf8'));
+          const script = pkg.scripts?.['build:desktop:assets'] ?? '';
+          const marker = '&& pnpm run build:mobile-web';
+          const mobileBuildScript = 'config/scripts/build/mobile-web-app/build-mobile-web-app-bundle.mjs';
+          const mobileVerifyScript =
+            'config/scripts/desktop-distribution/runtime-verification/verify-packaged-mobile-web-bundle.cjs';
+
+          if (script.includes(marker) && existsSync(mobileBuildScript) && existsSync(mobileVerifyScript)) {
+            const idx = script.indexOf(marker);
+            const before = script.slice(0, idx).trim();
+            const after = script.slice(idx + marker.length).replace(/^\s*&&\s*/, '').trim();
+            if (before) {
+              execSync(before, { stdio: 'inherit' });
+            }
+            execSync(`node ${mobileBuildScript}`, { stdio: 'inherit' });
+            const { assertMobileWebBundleBuilt } = require(`./${mobileVerifyScript}`);
+            assertMobileWebBundleBuilt();
+            if (after) {
+              execSync(after, { stdio: 'inherit' });
+            }
+          } else {
+            execSync('pnpm run build:desktop:assets', { stdio: 'inherit' });
+          }
+          NODE
           pnpm run build:native
           pnpm run ensure:electron-runtime
 
