@@ -24,11 +24,11 @@ on:
       macos_runner:
         description: GitHub hosted macOS arm64 runner label
         required: false
-        default: macos-14
+        default: macos-15
         type: choice
         options:
-          - macos-14
           - macos-15
+          - macos-26
           - macos-latest
 
 permissions:
@@ -122,7 +122,7 @@ jobs:
     name: Build macOS arm64 bundle
     needs: check
     if: needs.check.outputs.should_build == 'true'
-    runs-on: ${{ inputs.macos_runner || 'macos-14' }}
+    runs-on: ${{ inputs.macos_runner || 'macos-15' }}
     timeout-minutes: 60
     env:
       ORCA_BACKGROUND_LAUNCH: '1'
