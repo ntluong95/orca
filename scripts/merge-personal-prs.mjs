@@ -6,8 +6,12 @@ import { appendFileSync, writeFileSync } from 'node:fs'
 function git(args, { capture = true, allowFailure = false } = {}) {
   const result = spawnSync('git', args, {
     encoding: 'utf8',
+    maxBuffer: 64 * 1024 * 1024,
     stdio: capture ? 'pipe' : 'inherit'
   })
+  if (result.error) {
+    throw result.error
+  }
   if (result.status !== 0 && !allowFailure) {
     const details = capture ? `${result.stdout ?? ''}\n${result.stderr ?? ''}`.trim() : ''
     throw new Error(`git ${args.join(' ')} failed (${result.status}): ${details}`)
@@ -102,13 +106,22 @@ function resolveJsonConflict3Way(filePath, merger) {
   const baseJson = readGitStageJson(1, filePath)
   const oursJson = readGitStageJson(2, filePath)
   const theirsJson = readGitStageJson(3, filePath)
+  if (oursJson === undefined || theirsJson === undefined) {
+    throw new Error(`Missing git stage JSON content while resolving ${filePath}`)
+  }
   const mergedJson = merger(baseJson, oursJson, theirsJson)
+  if (mergedJson === undefined) {
+    throw new Error(`3-way JSON merge produced undefined for ${filePath}`)
+  }
   writeFileSync(filePath, `${JSON.stringify(mergedJson, null, 2)}\n`)
   git(['add', filePath])
 }
 
 function readGitStageJson(stage, filePath) {
   const res = git(['show', `:${stage}:${filePath}`], { allowFailure: true })
+  if (res.error) {
+    throw res.error
+  }
   if (res.status !== 0) {
     return undefined
   }
