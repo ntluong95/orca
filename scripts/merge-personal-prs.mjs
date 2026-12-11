@@ -69,6 +69,44 @@ function mergeJson3Way(base, ours, theirs, keyPath = '') {
   throw new Error(`Conflicting leaf values at JSON path "${keyPath || '<root>'}"`)
 }
 
+function mergeStringSet3Way(base, ours, theirs) {
+  const baseSet = new Set(Array.isArray(base) ? base : [])
+  const oursSet = new Set(Array.isArray(ours) ? ours : [])
+  const theirsSet = new Set(Array.isArray(theirs) ? theirs : [])
+  const merged = new Set()
+  for (const item of oursSet) {
+    if (!baseSet.has(item) || theirsSet.has(item)) {
+      merged.add(item)
+    }
+  }
+  for (const item of theirsSet) {
+    if (!baseSet.has(item)) {
+      merged.add(item)
+    }
+  }
+  return Array.from(merged).sort()
+}
+
+function mergeProtectedCopyKeys3Way(base, ours, theirs) {
+  if (!isPlainObject(ours) || !isPlainObject(theirs)) {
+    throw new Error('Expected plain JSON objects in protected-copy-keys.json')
+  }
+  const baseObj = isPlainObject(base) ? base : {}
+  return {
+    keys: mergeStringSet3Way(baseObj.keys, ours.keys, theirs.keys),
+    prefixes: mergeStringSet3Way(baseObj.prefixes, ours.prefixes, theirs.prefixes)
+  }
+}
+
+function resolveJsonConflict3Way(filePath, merger) {
+  const baseJson = readGitStageJson(1, filePath)
+  const oursJson = readGitStageJson(2, filePath)
+  const theirsJson = readGitStageJson(3, filePath)
+  const mergedJson = merger(baseJson, oursJson, theirsJson)
+  writeFileSync(filePath, `${JSON.stringify(mergedJson, null, 2)}\n`)
+  git(['add', filePath])
+}
+
 function readGitStageJson(stage, filePath) {
   const res = git(['show', `:${stage}:${filePath}`], { allowFailure: true })
   if (res.status !== 0) {
@@ -117,15 +155,17 @@ for (const spec of specs) {
       git(['checkout', '--ours', 'pnpm-lock.yaml'])
       git(['add', 'pnpm-lock.yaml'])
       lockfileNeedsRefresh = true
-    } else if (filePath === 'src/renderer/src/i18n/locales/en.json') {
-      console.log('Resolving mechanical conflict in src/renderer/src/i18n/locales/en.json via 3-way JSON merge.')
+    } else if (
+      filePath === 'src/renderer/src/i18n/locales/en.json' ||
+      filePath === 'src/shared/plugins/languages/protected-copy-keys.json'
+    ) {
+      const merger =
+        filePath === 'src/renderer/src/i18n/locales/en.json'
+          ? mergeJson3Way
+          : mergeProtectedCopyKeys3Way
+      console.log(`Resolving mechanical conflict in ${filePath} via 3-way JSON merge.`)
       try {
-        const baseJson = readGitStageJson(1, filePath)
-        const oursJson = readGitStageJson(2, filePath)
-        const theirsJson = readGitStageJson(3, filePath)
-        const mergedJson = mergeJson3Way(baseJson, oursJson, theirsJson)
-        writeFileSync(filePath, `${JSON.stringify(mergedJson, null, 2)}\n`)
-        git(['add', filePath])
+        resolveJsonConflict3Way(filePath, merger)
       } catch (error) {
         console.error(`Failed 3-way merge of ${filePath}:`, error)
         unresolved.push(filePath)
