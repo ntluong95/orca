@@ -21,6 +21,15 @@ on:
         required: false
         default: true
         type: boolean
+      macos_runner:
+        description: GitHub hosted macOS arm64 runner label
+        required: false
+        default: macos-14
+        type: choice
+        options:
+          - macos-14
+          - macos-15
+          - macos-latest
 
 permissions:
   contents: write
@@ -113,7 +122,7 @@ jobs:
     name: Build macOS arm64 bundle
     needs: check
     if: needs.check.outputs.should_build == 'true'
-    runs-on: macos-latest
+    runs-on: ${{ inputs.macos_runner || 'macos-14' }}
     timeout-minutes: 60
     env:
       ORCA_BACKGROUND_LAUNCH: '1'
@@ -239,6 +248,38 @@ jobs:
             pnpm install --frozen-lockfile --cpu=current,arm64
           fi
           pnpm -C mobile install --frozen-lockfile
+
+      - name: Ensure Swift 6+ toolchain
+        run: |
+          set -euo pipefail
+          swift_major() {
+            "$1" --version 2>/dev/null | sed -n 's/.*Swift version \([0-9]*\)\..*/\1/p' | head -n 1
+          }
+          current_major="$(swift_major swift)"
+          if [[ -z "$current_major" || "$current_major" -lt 6 ]]; then
+            shopt -s nullglob
+            candidates=(/Applications/Xcode_26*.app /Applications/Xcode_16*.app /Applications/Xcode*.app)
+            if [[ ${#candidates[@]} -gt 0 ]]; then
+              while IFS= read -r candidate; do
+                swift_bin="$candidate/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/swift"
+                if [[ -x "$swift_bin" && -d "$candidate/Contents/Developer" ]]; then
+                  cand_major="$(swift_major "$swift_bin")"
+                  if [[ -n "$cand_major" && "$cand_major" -ge 6 ]]; then
+                    echo "Selecting $candidate for Swift $cand_major"
+                    sudo xcode-select -s "$candidate/Contents/Developer"
+                    break
+                  fi
+                fi
+              done < <(printf '%s\n' "${candidates[@]}" | sort -Vr)
+            fi
+          fi
+          swift --version
+          xcodebuild -version
+          current_major="$(swift_major swift)"
+          if [[ -z "$current_major" || "$current_major" -lt 6 ]]; then
+            echo "::error::Swift 6+ required by Package.swift, found: $(swift --version)"
+            exit 1
+          fi
 
       - name: Build desktop assets, native helpers, and Electron runtime
         working-directory: orca
