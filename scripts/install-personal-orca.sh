@@ -62,14 +62,17 @@ fi
 parsed_info="$(node -e '
 const m = JSON.parse(process.argv[1]);
 const prs = (m.includedPrs || []).map((p) => `#${p}`).join(", ") || "none";
-console.log([m.version || "", m.upstreamSha || "", m.mergedSha || "", m.builtAt || "", prs].join("\t"));
+console.log([m.version || "-", m.officialTag || "-", m.upstreamSha || "-", m.mergedSha || "-", m.builtAt || "-", prs].join("\t"));
 ' "$manifest_json")"
 
-IFS=$'\t' read -r latest_version upstream_sha merged_sha built_at included_prs <<< "$parsed_info"
+IFS=$'\t' read -r latest_version official_tag upstream_sha merged_sha built_at included_prs <<< "$parsed_info"
 installed_version="$(read_installed_version)"
 
 echo "Installed : ${installed_version}"
 echo "Latest    : ${latest_version}"
+if [[ "$official_tag" != "-" ]]; then
+  echo "Official  : ${official_tag}"
+fi
 echo "Upstream  : ${upstream_sha} (merged ${merged_sha})"
 echo "PRs       : ${included_prs}"
 echo "Built at  : ${built_at}"

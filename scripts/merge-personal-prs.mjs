@@ -3,11 +3,12 @@
 import { execFileSync, spawnSync } from 'node:child_process'
 import { appendFileSync, writeFileSync } from 'node:fs'
 
-function git(args, { capture = true, allowFailure = false } = {}) {
+function git(args, { capture = true, allowFailure = false, env } = {}) {
   const result = spawnSync('git', args, {
     encoding: 'utf8',
     maxBuffer: 64 * 1024 * 1024,
-    stdio: capture ? 'pipe' : 'inherit'
+    stdio: capture ? 'pipe' : 'inherit',
+    ...(env ? { env } : {})
   })
   if (result.error) {
     throw result.error
@@ -27,7 +28,19 @@ function deepEqual(left, right) {
   return JSON.stringify(left) === JSON.stringify(right)
 }
 
-function mergeJson3Way(base, ours, theirs, keyPath = '') {
+function orderedUnionKeys(ours, theirs, baseObj, preserveOursOrder) {
+  const all = new Set([...Object.keys(ours), ...Object.keys(theirs), ...Object.keys(baseObj)])
+  if (!preserveOursOrder) {
+    return Array.from(all).sort()
+  }
+  const oursKeys = Object.keys(ours)
+  const extraKeys = Array.from(all)
+    .filter((key) => !Object.hasOwn(ours, key))
+    .sort()
+  return [...oursKeys, ...extraKeys]
+}
+
+function mergeJson3Way(base, ours, theirs, keyPath = '', options = {}) {
   if (deepEqual(ours, theirs)) {
     return ours
   }
@@ -40,9 +53,8 @@ function mergeJson3Way(base, ours, theirs, keyPath = '') {
   if (isPlainObject(ours) && isPlainObject(theirs)) {
     const baseObj = isPlainObject(base) ? base : {}
     const merged = {}
-    const keys = Array.from(
-      new Set([...Object.keys(ours), ...Object.keys(theirs), ...Object.keys(baseObj)])
-    ).sort()
+    const preserveOursOrder = options.preserveTopLevelOrder === true && keyPath === ''
+    const keys = orderedUnionKeys(ours, theirs, baseObj, preserveOursOrder)
     for (const key of keys) {
       const hasOurs = Object.hasOwn(ours, key)
       const hasTheirs = Object.hasOwn(theirs, key)
@@ -54,7 +66,8 @@ function mergeJson3Way(base, ours, theirs, keyPath = '') {
           hasBase ? baseObj[key] : undefined,
           ours[key],
           theirs[key],
-          childPath
+          childPath,
+          options
         )
       } else if (hasOurs) {
         // Keep upstream unless theirs explicitly deleted an existing base key.
@@ -71,6 +84,18 @@ function mergeJson3Way(base, ours, theirs, keyPath = '') {
     return merged
   }
   throw new Error(`Conflicting leaf values at JSON path "${keyPath || '<root>'}"`)
+}
+
+function mergePackageJson3Way(base, ours, theirs) {
+  if (!isPlainObject(ours) || !isPlainObject(theirs)) {
+    throw new Error('Expected plain JSON objects in package.json')
+  }
+  const merged = mergeJson3Way(base, ours, theirs, '', { preserveTopLevelOrder: true })
+  // Always retain the official base release version on personal builds.
+  if (typeof ours.version === 'string') {
+    merged.version = ours.version
+  }
+  return merged
 }
 
 function mergeStringSet3Way(base, ours, theirs) {
@@ -102,6 +127,17 @@ function mergeProtectedCopyKeys3Way(base, ours, theirs) {
   }
 }
 
+function readGitStageJson(stage, filePath) {
+  const res = git(['show', `:${stage}:${filePath}`], { allowFailure: true })
+  if (res.error) {
+    throw res.error
+  }
+  if (res.status !== 0) {
+    return undefined
+  }
+  return JSON.parse(res.stdout)
+}
+
 function resolveJsonConflict3Way(filePath, merger) {
   const baseJson = readGitStageJson(1, filePath)
   const oursJson = readGitStageJson(2, filePath)
@@ -117,57 +153,26 @@ function resolveJsonConflict3Way(filePath, merger) {
   git(['add', filePath])
 }
 
-function readGitStageJson(stage, filePath) {
-  const res = git(['show', `:${stage}:${filePath}`], { allowFailure: true })
-  if (res.error) {
-    throw res.error
-  }
-  if (res.status !== 0) {
-    return undefined
-  }
-  return JSON.parse(res.stdout)
-}
-
-const forkUrl = process.env.FORK_URL || 'https://github.com/ntluong95/orca.git'
-const specsRaw = process.env.PR_SPECS || '[]'
-const specs = JSON.parse(specsRaw)
-
-git(['config', 'user.name', 'ntluong95-bot'])
-git(['config', 'user.email', 'ph.ntluong95@gmail.com'])
-
-let lockfileNeedsRefresh = false
-
-for (const spec of specs) {
-  const { prNumber, branch } = spec
-  const remoteRef = `refs/remotes/fork/${branch}`
-  console.log(`\n==> Merging PR #${prNumber} (${branch})`)
-  git(['fetch', '--no-tags', forkUrl, `refs/heads/${branch}:${remoteRef}`], { capture: false })
-
-  const mergeResult = git(['merge', '--no-edit', remoteRef], { capture: true, allowFailure: true })
-  if (mergeResult.status === 0) {
-    console.log(`Merged PR #${prNumber} cleanly.`)
-    continue
-  }
-
-  const unmerged = git(['diff', '--name-only', '--diff-filter=U'])
-    .stdout.split('\n')
-    .map((line) => line.trim())
-    .filter(Boolean)
-
-  if (unmerged.length === 0) {
-    git(['merge', '--abort'], { allowFailure: true })
-    throw new Error(
-      `PR #${prNumber} merge failed without unmerged files:\n${mergeResult.stdout}\n${mergeResult.stderr}`
-    )
-  }
-
+function resolveUnmergedFiles(unmerged) {
   const unresolved = []
+  let needsLockfileRefresh = false
   for (const filePath of unmerged) {
     if (filePath === 'pnpm-lock.yaml') {
-      console.log('Resolving mechanical conflict in pnpm-lock.yaml (taking upstream + refreshing lockfile).')
+      console.log(
+        'Resolving mechanical conflict in pnpm-lock.yaml (taking upstream + refreshing lockfile).'
+      )
       git(['checkout', '--ours', 'pnpm-lock.yaml'])
       git(['add', 'pnpm-lock.yaml'])
-      lockfileNeedsRefresh = true
+      needsLockfileRefresh = true
+    } else if (filePath === 'package.json') {
+      console.log('Resolving conflict in package.json via 3-way JSON merge (keeping base version).')
+      try {
+        resolveJsonConflict3Way(filePath, mergePackageJson3Way)
+        needsLockfileRefresh = true
+      } catch (error) {
+        console.error('Failed 3-way merge of package.json:', error)
+        unresolved.push(filePath)
+      }
     } else if (
       filePath === 'src/renderer/src/i18n/locales/en.json' ||
       filePath === 'src/shared/plugins/languages/protected-copy-keys.json'
@@ -187,15 +192,167 @@ for (const spec of specs) {
       unresolved.push(filePath)
     }
   }
+  return { unresolved, needsLockfileRefresh }
+}
 
-  if (unresolved.length > 0) {
-    console.error(`::error::PR #${prNumber} (${branch}) has unresolvable merge conflicts in: ${unresolved.join(', ')}`)
-    git(['merge', '--abort'], { allowFailure: true })
-    process.exit(1)
+function resolveTargetCommit(forkUrl, branch, pinnedSha) {
+  const remoteRef = `refs/remotes/fork/${branch}`
+  git(['fetch', '--no-tags', forkUrl, `refs/heads/${branch}:${remoteRef}`], { capture: false })
+  if (pinnedSha && /^[0-9a-f]{40}$/i.test(pinnedSha)) {
+    const hasPinned = git(['cat-file', '-e', `${pinnedSha}^{commit}`], { allowFailure: true })
+    if (hasPinned.status === 0) {
+      return pinnedSha
+    }
+  }
+  return remoteRef
+}
+
+function resolveBaseOnUpstream(upstreamMainRef, targetCommit) {
+  const mb = git(['merge-base', upstreamMainRef, targetCommit], { allowFailure: true })
+  if (mb.status !== 0) {
+    return null
+  }
+  const sha = mb.stdout.trim()
+  return sha || null
+}
+
+function applyPr(spec, { forkUrl, upstreamMainRef }) {
+  const { prNumber, branch, sha } = spec
+  console.log(`\n==> Applying PR #${prNumber} (${branch})`)
+  const prevHead = git(['rev-parse', 'HEAD']).stdout.trim()
+  const targetCommit = resolveTargetCommit(forkUrl, branch, sha)
+  const baseSha = resolveBaseOnUpstream(upstreamMainRef, targetCommit)
+  const baseIsAncestor =
+    baseSha !== null &&
+    git(['merge-base', '--is-ancestor', baseSha, 'HEAD'], { allowFailure: true }).status === 0
+
+  let mode = 'merge'
+  let applyResult
+  if (baseSha && !baseIsAncestor) {
+    // Isolate only PR changes on top of its origin/main base so unreleased main commits stay out.
+    mode = 'cherry-pick'
+    console.log(
+      `Upstream base ${baseSha.slice(0, 11)} is ahead of current HEAD; cherry-picking PR delta only.`
+    )
+    const squashedCommit = git([
+      'commit-tree',
+      `${targetCommit}^{tree}`,
+      '-p',
+      baseSha,
+      '-m',
+      `Apply PR #${prNumber} (${branch})`
+    ]).stdout.trim()
+    applyResult = git(['cherry-pick', '--no-edit', '--allow-empty', squashedCommit], {
+      capture: true,
+      allowFailure: true
+    })
+  } else {
+    applyResult = git(['merge', '--no-edit', targetCommit], {
+      capture: true,
+      allowFailure: true
+    })
   }
 
-  git(['commit', '--no-edit'], { capture: false })
-  console.log(`Merged PR #${prNumber} after resolving mechanical conflicts.`)
+  let needsLockfileRefresh = false
+  if (applyResult.status !== 0) {
+    const unmerged = git(['diff', '--name-only', '--diff-filter=U'])
+      .stdout.split('\n')
+      .map((line) => line.trim())
+      .filter(Boolean)
+
+    if (unmerged.length === 0) {
+      git([mode, '--abort'], { allowFailure: true })
+      throw new Error(
+        `PR #${prNumber} ${mode} failed without unmerged files:\n${applyResult.stdout}\n${applyResult.stderr}`
+      )
+    }
+
+    const resolved = resolveUnmergedFiles(unmerged)
+    needsLockfileRefresh = resolved.needsLockfileRefresh
+    if (resolved.unresolved.length > 0) {
+      git([mode, '--abort'], { allowFailure: true })
+      return {
+        ok: false,
+        prNumber,
+        branch,
+        mode,
+        files: resolved.unresolved
+      }
+    }
+
+    if (mode === 'cherry-pick') {
+      const hasStaged = git(['diff', '--cached', '--name-only']).stdout.trim().length > 0
+      if (hasStaged) {
+        git(['-c', 'core.editor=true', 'cherry-pick', '--continue'], {
+          capture: false,
+          env: { ...process.env, GIT_EDITOR: 'true' }
+        })
+      } else {
+        git(['cherry-pick', '--skip'], { capture: false })
+      }
+    } else {
+      git(['commit', '--no-edit'], { capture: false })
+    }
+    console.log(`Applied PR #${prNumber} (${mode}) after resolving mechanical conflicts.`)
+  } else {
+    console.log(`Applied PR #${prNumber} (${mode}) cleanly.`)
+  }
+
+  const changedFiles = git(['diff', '--name-only', prevHead, 'HEAD'])
+    .stdout.split('\n')
+    .map((line) => line.trim())
+    .filter(Boolean)
+  if (changedFiles.includes('package.json')) {
+    needsLockfileRefresh = true
+  }
+
+  return { ok: true, prNumber, branch, mode, needsLockfileRefresh }
+}
+
+const forkUrl = process.env.FORK_URL || 'https://github.com/ntluong95/orca.git'
+const upstreamMainRef = process.env.UPSTREAM_MAIN_REF || 'origin/main'
+const specsRaw = process.env.PR_SPECS || '[]'
+const specs = JSON.parse(specsRaw)
+const verifyOnly = process.env.VERIFY_ONLY === 'true'
+const officialTag = process.env.OFFICIAL_TAG || 'HEAD'
+
+git(['config', 'user.name', 'ntluong95-bot'])
+git(['config', 'user.email', 'ph.ntluong95@gmail.com'])
+
+let lockfileNeedsRefresh = false
+const failures = []
+
+for (const spec of specs) {
+  const outcome = applyPr(spec, { forkUrl, upstreamMainRef })
+  if (!outcome.ok) {
+    failures.push(outcome)
+    console.error(
+      `::error::PR #${outcome.prNumber} (${outcome.branch}) has unresolvable ${outcome.mode} conflicts against ${officialTag}: ${outcome.files.join(', ')}`
+    )
+    if (!verifyOnly) {
+      break
+    }
+    continue
+  }
+  if (outcome.needsLockfileRefresh) {
+    lockfileNeedsRefresh = true
+  }
+}
+
+if (failures.length > 0) {
+  if (process.env.GITHUB_STEP_SUMMARY) {
+    const rows = failures
+      .map(
+        (f) =>
+          `| PR #${f.prNumber} | \`${f.branch}\` | ${f.mode} | ${f.files.map((file) => `\`${file}\``).join(', ')} |`
+      )
+      .join('\n')
+    appendFileSync(
+      process.env.GITHUB_STEP_SUMMARY,
+      `### Pre-Build Conflict Check Failed (\`${officialTag}\`)\n\n| PR | Branch | Mode | Conflicting Files |\n| --- | --- | --- | --- |\n${rows}\n`
+    )
+  }
+  process.exit(1)
 }
 
 const mergedSha = execFileSync('git', ['rev-parse', '--short=12', 'HEAD'], {

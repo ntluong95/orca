@@ -2,12 +2,17 @@ name: Personal macOS Build
 
 on:
   schedule:
-    # Build daily at 04:00 UTC if upstream main or an unmerged PR moved.
-    - cron: '0 4 * * *'
+    # Check hourly at :15 for a new official stablyai/orca release or PR update.
+    - cron: '15 * * * *'
   workflow_dispatch:
     inputs:
+      official_tag:
+        description: Optional official stablyai/orca release tag (e.g. v1.4.308); empty uses releases/latest
+        required: false
+        default: ''
+        type: string
       force_rebuild:
-        description: Rebuild even if upstream main and PR commits match the latest release
+        description: Rebuild even if official release tag and PR commits match personal-latest
         required: false
         default: false
         type: boolean
@@ -40,11 +45,13 @@ concurrency:
 
 jobs:
   check:
-    name: Check upstream and PR state
+    name: Check official release and PR state
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
       should_build: ${{ steps.resolve.outputs.should_build }}
+      official_tag: ${{ steps.resolve.outputs.official_tag }}
+      official_version: ${{ steps.resolve.outputs.official_version }}
       upstream_sha: ${{ steps.resolve.outputs.upstream_sha }}
       include_pr_60939: ${{ steps.resolve.outputs.include_pr_60939 }}
       include_pr_61138: ${{ steps.resolve.outputs.include_pr_61138 }}
@@ -52,11 +59,12 @@ jobs:
       pr_61138_sha: ${{ steps.resolve.outputs.pr_61138_sha }}
       build_key: ${{ steps.resolve.outputs.build_key }}
     steps:
-      - name: Resolve upstream main and PR status
+      - name: Resolve official release tag and PR status
         id: resolve
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          INPUT_OFFICIAL_TAG: ${{ github.event.inputs.official_tag || '' }}
           FORCE_REBUILD: ${{ github.event.inputs.force_rebuild || 'false' }}
           WANT_60939: ${{ github.event.inputs.include_pr_60939 || 'true' }}
           WANT_61138: ${{ github.event.inputs.include_pr_61138 || 'true' }}
@@ -64,7 +72,13 @@ jobs:
         run: |
           set -euo pipefail
 
-          upstream_sha="$(gh api repos/stablyai/orca/commits/main --jq .sha)"
+          if [[ -n "$INPUT_OFFICIAL_TAG" ]]; then
+            official_tag="$INPUT_OFFICIAL_TAG"
+          else
+            official_tag="$(gh api repos/stablyai/orca/releases/latest --jq .tag_name)"
+          fi
+          official_version="${official_tag#v}"
+          upstream_sha="$(gh api "repos/stablyai/orca/commits/${official_tag}" --jq .sha)"
 
           check_pr() {
             local pr_number="$1" branch="$2" want="$3"
@@ -89,7 +103,7 @@ jobs:
           IFS=$'\t' read -r include_60939 sha_60939 < <(check_pr 60939 feat/open-in-custom-icons-positron-file-manager "$WANT_60939")
           IFS=$'\t' read -r include_61138 sha_61138 < <(check_pr 61138 feat/orchestration-chart-builder "$WANT_61138")
 
-          build_key="${upstream_sha:0:11}-${sha_60939:0:11}-${sha_61138:0:11}"
+          build_key="${official_tag}-${upstream_sha:0:11}-${sha_60939:0:11}-${sha_61138:0:11}"
 
           prev_key=""
           manifest_url="https://github.com/${FORK_REPO}/releases/download/personal-latest/build-manifest.json"
@@ -102,7 +116,7 @@ jobs:
             should_build="true"
           fi
 
-          echo "Upstream main : $upstream_sha"
+          echo "Official tag  : $official_tag ($official_version @ $upstream_sha)"
           echo "PR #60939     : include=$include_60939 ($sha_60939)"
           echo "PR #61138     : include=$include_61138 ($sha_61138)"
           echo "Build key     : $build_key (previous: ${prev_key:-none})"
@@ -110,6 +124,8 @@ jobs:
 
           {
             echo "should_build=$should_build"
+            echo "official_tag=$official_tag"
+            echo "official_version=$official_version"
             echo "upstream_sha=$upstream_sha"
             echo "include_pr_60939=$include_60939"
             echo "include_pr_61138=$include_61138"
@@ -118,9 +134,82 @@ jobs:
             echo "build_key=$build_key"
           } >> "$GITHUB_OUTPUT"
 
+  verify-conflicts:
+    name: Verify both personal PRs merge cleanly onto official release
+    needs: check
+    if: needs.check.outputs.should_build == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      merged_sha: ${{ steps.verify.outputs.merged_sha }}
+      lockfile_refresh: ${{ steps.verify.outputs.lockfile_refresh }}
+    steps:
+      - name: Checkout personal build scripts
+        uses: actions/checkout@v6
+        with:
+          path: _personal
+          persist-credentials: false
+
+      - name: Clone upstream at official release tag
+        env:
+          OFFICIAL_TAG: ${{ needs.check.outputs.official_tag }}
+          UPSTREAM_SHA: ${{ needs.check.outputs.upstream_sha }}
+        run: |
+          set -euo pipefail
+          git clone --filter=blob:none --no-checkout --branch main https://github.com/stablyai/orca.git orca
+          git -C orca fetch --no-tags origin "refs/tags/${OFFICIAL_TAG}:refs/tags/${OFFICIAL_TAG}"
+          git -C orca checkout -B personal-head "$UPSTREAM_SHA"
+
+      - name: Check both PRs for merge conflicts against official release
+        id: verify
+        working-directory: orca
+        env:
+          FORK_URL: https://github.com/${{ github.repository }}.git
+          OFFICIAL_TAG: ${{ needs.check.outputs.official_tag }}
+          INCLUDE_60939: ${{ needs.check.outputs.include_pr_60939 }}
+          INCLUDE_61138: ${{ needs.check.outputs.include_pr_61138 }}
+          PR_60939_SHA: ${{ needs.check.outputs.pr_60939_sha }}
+          PR_61138_SHA: ${{ needs.check.outputs.pr_61138_sha }}
+          VERIFY_ONLY: 'true'
+        run: |
+          set -euo pipefail
+          pr_specs="$(node -e '
+            const specs = [];
+            if (process.env.INCLUDE_60939 === "true") {
+              specs.push({
+                prNumber: 60939,
+                branch: "feat/open-in-custom-icons-positron-file-manager",
+                sha: process.env.PR_60939_SHA
+              });
+            }
+            if (process.env.INCLUDE_61138 === "true") {
+              specs.push({
+                prNumber: 61138,
+                branch: "feat/orchestration-chart-builder",
+                sha: process.env.PR_61138_SHA
+              });
+            }
+            process.stdout.write(JSON.stringify(specs));
+          ')"
+          PR_SPECS="$pr_specs" node ../_personal/scripts/merge-personal-prs.mjs
+
+      - name: Verify updater patch and official version preservation
+        working-directory: orca
+        env:
+          OFFICIAL_VERSION: ${{ needs.check.outputs.official_version }}
+        run: |
+          set -euo pipefail
+          node ../_personal/scripts/disable-upstream-updater.mjs
+          node -e '
+            const pkg = require("./package.json");
+            if (pkg.version !== process.env.OFFICIAL_VERSION) {
+              throw new Error(`Expected package.json version ${process.env.OFFICIAL_VERSION}, got ${pkg.version}`);
+            }
+          '
+
   build-mac:
     name: Build macOS arm64 bundle
-    needs: check
+    needs: [check, verify-conflicts]
     if: needs.check.outputs.should_build == 'true'
     runs-on: ${{ inputs.macos_runner || 'macos-15' }}
     timeout-minutes: 60
@@ -135,30 +224,43 @@ jobs:
           path: _personal
           persist-credentials: false
 
-      - name: Clone upstream main at pinned SHA
+      - name: Clone upstream at official release tag
         env:
+          OFFICIAL_TAG: ${{ needs.check.outputs.official_tag }}
           UPSTREAM_SHA: ${{ needs.check.outputs.upstream_sha }}
         run: |
           set -euo pipefail
-          git clone --filter=blob:none --branch main https://github.com/stablyai/orca.git orca
+          git clone --filter=blob:none --no-checkout --branch main https://github.com/stablyai/orca.git orca
+          git -C orca fetch --no-tags origin "refs/tags/${OFFICIAL_TAG}:refs/tags/${OFFICIAL_TAG}"
           git -C orca checkout -B personal-head "$UPSTREAM_SHA"
 
-      - name: Merge unmerged personal PRs onto upstream main
+      - name: Merge unmerged personal PRs onto official release
         id: merge
         working-directory: orca
         env:
           FORK_URL: https://github.com/${{ github.repository }}.git
+          OFFICIAL_TAG: ${{ needs.check.outputs.official_tag }}
           INCLUDE_60939: ${{ needs.check.outputs.include_pr_60939 }}
           INCLUDE_61138: ${{ needs.check.outputs.include_pr_61138 }}
+          PR_60939_SHA: ${{ needs.check.outputs.pr_60939_sha }}
+          PR_61138_SHA: ${{ needs.check.outputs.pr_61138_sha }}
         run: |
           set -euo pipefail
           pr_specs="$(node -e '
             const specs = [];
             if (process.env.INCLUDE_60939 === "true") {
-              specs.push({ prNumber: 60939, branch: "feat/open-in-custom-icons-positron-file-manager" });
+              specs.push({
+                prNumber: 60939,
+                branch: "feat/open-in-custom-icons-positron-file-manager",
+                sha: process.env.PR_60939_SHA
+              });
             }
             if (process.env.INCLUDE_61138 === "true") {
-              specs.push({ prNumber: 61138, branch: "feat/orchestration-chart-builder" });
+              specs.push({
+                prNumber: 61138,
+                branch: "feat/orchestration-chart-builder",
+                sha: process.env.PR_61138_SHA
+              });
             }
             process.stdout.write(JSON.stringify(specs));
           ')"
@@ -171,7 +273,8 @@ jobs:
       - name: Compute build metadata
         id: meta
         env:
-          UPSTREAM_SHA: ${{ needs.check.outputs.upstream_sha }}
+          OFFICIAL_VERSION: ${{ needs.check.outputs.official_version }}
+          MERGED_SHA: ${{ steps.merge.outputs.merged_sha }}
         run: |
           set -euo pipefail
           node - <<'NODE' >> "$GITHUB_OUTPUT"
@@ -179,11 +282,13 @@ jobs:
           const pm = pkg.packageManager || '';
           const pnpmVersion = pm.startsWith('pnpm@') ? pm.split('@')[1].split('+')[0] : '12.18.0';
           const date = new Date().toISOString().slice(0, 10).replace(/-/g, '');
-          const upstreamShort = process.env.UPSTREAM_SHA.slice(0, 11);
-          const buildVersion = `${pkg.version}-personal.${date}.${upstreamShort}`;
+          const officialVersion = process.env.OFFICIAL_VERSION || pkg.version;
+          const mergedShort = process.env.MERGED_SHA.slice(0, 7);
+          const buildVersion = `${officialVersion}-personal.${date}.${mergedShort}`;
           console.log(`pnpm_version=${pnpmVersion}`);
-          console.log(`base_version=${pkg.version}`);
+          console.log(`base_version=${officialVersion}`);
           console.log(`build_version=${buildVersion}`);
+          console.log(`release_tag=v${buildVersion}`);
           console.log(`built_at=${new Date().toISOString()}`);
           NODE
 
@@ -358,6 +463,8 @@ jobs:
           const manifest = {
             version: process.env.BUILD_VERSION,
             baseVersion: process.env.BASE_VERSION,
+            officialTag: process.env.OFFICIAL_TAG,
+            officialVersion: process.env.OFFICIAL_VERSION,
             buildKey: process.env.BUILD_KEY,
             upstreamSha: process.env.UPSTREAM_SHA,
             mergedSha: process.env.MERGED_SHA,
@@ -377,7 +484,7 @@ jobs:
           const notes = [
             `Personal macOS (arm64) build \`${manifest.version}\``,
             '',
-            `- **Upstream**: \`stablyai/orca@main\` (\`${manifest.upstreamSha.slice(0, 11)}\`)`,
+            `- **Official Base**: \`stablyai/orca@${manifest.officialTag}\` (\`${manifest.upstreamSha.slice(0, 11)}\`)`,
             `- **Merged HEAD**: \`${manifest.mergedSha}\``,
             `- **Built at**: \`${manifest.builtAt}\``,
             '',
@@ -395,6 +502,8 @@ jobs:
         env:
           BUILD_VERSION: ${{ steps.meta.outputs.build_version }}
           BASE_VERSION: ${{ steps.meta.outputs.base_version }}
+          OFFICIAL_TAG: ${{ needs.check.outputs.official_tag }}
+          OFFICIAL_VERSION: ${{ needs.check.outputs.official_version }}
           BUILD_KEY: ${{ needs.check.outputs.build_key }}
           UPSTREAM_SHA: ${{ needs.check.outputs.upstream_sha }}
           MERGED_SHA: ${{ steps.merge.outputs.merged_sha }}
@@ -404,12 +513,37 @@ jobs:
           PR_61138_SHA: ${{ needs.check.outputs.pr_61138_sha }}
           BUILT_AT: ${{ steps.meta.outputs.built_at }}
 
-      - name: Publish personal-latest GitHub Release
+      - name: Publish versioned GitHub Release and personal-latest alias
         env:
           GH_TOKEN: ${{ github.token }}
           BUILD_VERSION: ${{ steps.meta.outputs.build_version }}
+          RELEASE_TAG: ${{ steps.meta.outputs.release_tag }}
         run: |
           set -euo pipefail
+          if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" \
+              _release/orca-macos-arm64.dmg \
+              _release/orca-macos-arm64.zip \
+              _release/build-manifest.json \
+              --repo "$GITHUB_REPOSITORY" \
+              --clobber
+            gh release edit "$RELEASE_TAG" \
+              --repo "$GITHUB_REPOSITORY" \
+              --title "Personal Build v${BUILD_VERSION}" \
+              --notes-file _release/release-notes.md \
+              --latest
+          else
+            gh release create "$RELEASE_TAG" \
+              _release/orca-macos-arm64.dmg \
+              _release/orca-macos-arm64.zip \
+              _release/build-manifest.json \
+              --repo "$GITHUB_REPOSITORY" \
+              --target personal-build \
+              --title "Personal Build v${BUILD_VERSION}" \
+              --notes-file _release/release-notes.md \
+              --latest
+          fi
+
           if gh release view personal-latest --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release upload personal-latest \
               _release/orca-macos-arm64.dmg \
@@ -439,8 +573,9 @@ jobs:
           cat <<EOF >> "$GITHUB_STEP_SUMMARY"
           ### Personal Orca Build Complete
           - **Version**: \`${{ steps.meta.outputs.build_version }}\`
-          - **Upstream SHA**: \`${{ needs.check.outputs.upstream_sha }}\`
+          - **Official Base**: \`${{ needs.check.outputs.official_tag }}\` (\`${{ needs.check.outputs.upstream_sha }}\`)
           - **PR #60939**: \`${{ needs.check.outputs.include_pr_60939 }}\` (\`${{ needs.check.outputs.pr_60939_sha }}\`)
           - **PR #61138**: \`${{ needs.check.outputs.include_pr_61138 }}\` (\`${{ needs.check.outputs.pr_61138_sha }}\`)
-          - **Release**: https://github.com/${{ github.repository }}/releases/tag/personal-latest
+          - **Release**: https://github.com/${{ github.repository }}/releases/tag/${{ steps.meta.outputs.release_tag }}
+          - **Updater Alias**: https://github.com/${{ github.repository }}/releases/tag/personal-latest
           EOF
