@@ -200,6 +200,7 @@ jobs:
         run: |
           set -euo pipefail
           node ../_personal/scripts/disable-upstream-updater.mjs
+          node ../_personal/scripts/patch-personal-build-guards.mjs
           node -e '
             const pkg = require("./package.json");
             if (pkg.version !== process.env.OFFICIAL_VERSION) {
@@ -269,6 +270,10 @@ jobs:
       - name: Disable upstream auto-updater on personal builds
         working-directory: orca
         run: node ../_personal/scripts/disable-upstream-updater.mjs
+
+      - name: Patch pre-split main chunk budget guard on older tags
+        working-directory: orca
+        run: node ../_personal/scripts/patch-personal-build-guards.mjs
 
       - name: Compute build metadata
         id: meta
